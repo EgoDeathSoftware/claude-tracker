@@ -154,6 +154,99 @@ describe('listOpenCodeSessions', () => {
     return dbPath;
   }
 
+  it('reads OpenCode 2 conversations alongside legacy-only sessions', async () => {
+    const now = Date.now();
+    const dbPath = createTestDB({
+      projectId: 'proj-1',
+      sessions: ['legacy-only', 'migrated'].map(id => ({
+        id,
+        project_id: 'proj-1',
+        directory: '/home/user/my-project',
+        model: JSON.stringify({ providerID: 'anthropic', id: 'claude-sonnet-4-6' }),
+        cost: 0,
+        time_updated: now,
+      })),
+      messages: [],
+    });
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT,
+          slug TEXT, title TEXT, model TEXT, cost REAL,
+          time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+          time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT
+        );
+        CREATE TABLE session_part (
+          message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+          call_id TEXT, time_created INTEGER NOT NULL, data TEXT,
+          PRIMARY KEY (message_id, ordinal)
+        );
+      `);
+      const addSession = db.prepare(`
+        INSERT INTO session_v2 VALUES (?, 'proj-1', ?, '/home/user/my-project',
+          'new-slug', NULL, NULL, 0.75, ?, ?)
+      `);
+      addSession.run('migrated', null, now - 3000, now);
+      addSession.run('child', 'migrated', now, now);
+      const addMessage = db.prepare(`
+        INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+        VALUES (@id, 'migrated', @type, @seq, @time, @time, @data)
+      `);
+      addMessage.run({
+        id: 'response', type: 'assistant', seq: 2, time: now - 1000,
+        data: JSON.stringify({ content: [{ type: 'text', text: 'Inline reply.' }] }),
+      });
+      addMessage.run({
+        id: 'prompt', type: 'user', seq: 1, time: now - 1000,
+        data: JSON.stringify({ text: 'Inspect the file.' }),
+      });
+      addMessage.run({ id: 'idle', type: 'idle', seq: 3, time: now, data: '{}' });
+      const addPart = db.prepare(`
+        INSERT INTO session_part VALUES ('response', 'migrated', ?, ?, ?, ?, ?)
+      `);
+      addPart.run(1, 'tool', 'call-1', now - 1000, JSON.stringify({
+        type: 'tool', name: 'read',
+        state: { input: { filePath: '/tmp/demo.txt' }, content: [{ type: 'text', text: 'File contents' }] },
+      }));
+      addPart.run(0, 'text', null, now - 1000, JSON.stringify({
+        type: 'text', text: 'I will read it.',
+      }));
+    } finally {
+      db.close();
+    }
+
+    const sessions = await listOpenCodeSessions(dbPath, 'test-source');
+    expect(sessions.map(s => s.id).sort()).toEqual(['child', 'legacy-only', 'migrated']);
+    const migrated = sessions.find(s => s.id === 'migrated');
+    expect(migrated).toMatchObject({
+      title: 'Inspect the file.',
+      model: 'unknown',
+      projectId: 'my-project',
+      slug: 'new-slug',
+      costUsd: 0.75,
+      turnCount: 1,
+      messages: [
+        { uuid: 'prompt', type: 'user', content: 'Inspect the file.' },
+        {
+          uuid: 'response', type: 'assistant', content: [
+            { type: 'text', text: 'I will read it.' },
+            { type: 'tool_use', id: 'call-1', name: 'read' },
+            { type: 'text', text: 'Inline reply.' },
+          ],
+        },
+      ],
+      toolCalls: [{ toolUseId: 'call-1', toolName: 'read', output: 'File contents' }],
+      fileChanges: [{ operation: 'read', filePath: '/tmp/demo.txt' }],
+    });
+    expect(sessions.find(s => s.id === 'child')).toMatchObject({
+      title: '(untitled)', isSubagent: true, parentSessionId: 'migrated', messages: [],
+    });
+  });
+
   it('returns Sessions matching session rows from SQLite DB', async () => {
     const fixture = {
       projectId: 'proj-1',

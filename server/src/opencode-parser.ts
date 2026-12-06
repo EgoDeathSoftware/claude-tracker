@@ -87,25 +87,87 @@ function columnExists(db: Database.Database, tableName: string, columnName: stri
   }
 }
 
+interface MessageRow {
+  id: string;
+  time_created: number | null;
+  time_updated: number;
+  data: string;
+  type?: 'user' | 'assistant';
+}
+
+interface MessageData {
+  role?: string;
+  text?: string;
+  content?: unknown[];
+}
+
+interface MessagePart {
+  type: string;
+  id?: string;
+  tool?: string;
+  name?: string;
+  text?: string;
+  callID?: string;
+  state?: Record<string, unknown>;
+}
+
+function readObject<T>(json: string): T | undefined {
+  try {
+    const value: unknown = JSON.parse(json);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as T;
+  } catch {
+    // Malformed message and part payloads need not discard a conversation.
+  }
+  return undefined;
+}
+
+function readToolOutput(state: Record<string, unknown>): string | undefined {
+  if (state['output'] !== undefined) {
+    return typeof state['output'] === 'string' ? state['output'] : JSON.stringify(state['output']);
+  }
+  if (Array.isArray(state['content'])) {
+    return state['content'].flatMap(part =>
+      part?.type === 'text' && typeof part.text === 'string' ? [part.text] : [],
+    ).join('\n');
+  }
+  const error = state['error'];
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message;
+  }
+  return undefined;
+}
+
 export async function listOpenCodeSessions(
   dbPath: string,
   sourceId: string,
 ): Promise<ParsedSession[]> {
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
 
-  try {
-    const hasSessionTimeCreated = columnExists(db, 'session', 'time_created');
+  const readSessions = (v2: boolean, seen?: ReadonlySet<string>): ParsedSession[] => {
+    const sessionTable = v2 ? 'session_v2' : 'session';
+    const hasSessionTimeCreated = columnExists(db, sessionTable, 'time_created');
     const hasMessageTimeCreated = columnExists(db, 'message', 'time_created');
+    const hasPartTimeCreated = columnExists(db, 'part', 'time_created');
 
-    // Query sessions - use time_created if available, otherwise time_updated
-    let rows: unknown[];
-    if (hasSessionTimeCreated) {
-      const stmt = db.prepare('SELECT * FROM session ORDER BY time_created');
-      rows = stmt.all();
-    } else {
-      const stmt = db.prepare('SELECT * FROM session ORDER BY time_updated');
-      rows = stmt.all();
-    }
+    const rows = db.prepare(`
+      SELECT * FROM ${sessionTable} ORDER BY ${hasSessionTimeCreated ? 'time_created' : 'time_updated'}
+    `).all();
+    const msgStmt = db.prepare<[string], MessageRow>(v2 ? `
+      SELECT id, type, time_created, time_updated, data
+      FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq
+    ` : `
+      SELECT * FROM message WHERE session_id = ?
+      ORDER BY ${hasMessageTimeCreated ? 'time_created' : 'time_updated'}
+    `);
+    const partStmt = v2 && !columnExists(db, 'session_part', 'ordinal')
+      ? undefined // Early OpenCode 2 databases stored assistant parts inline.
+      : db.prepare<[{ message: string; session: string }], { data: string; call_id?: string | null }>(v2 ? `
+        SELECT data, call_id FROM session_part WHERE message_id = @message AND session_id = @session
+        ORDER BY ordinal
+      ` : `
+        SELECT data FROM part WHERE message_id = @message
+        ORDER BY ${hasPartTimeCreated ? 'time_created' : 'time_updated'}
+      `);
 
     const sessions: ParsedSession[] = [];
     for (const row of rows) {
@@ -114,37 +176,21 @@ export async function listOpenCodeSessions(
           id: string;
           project_id: string;
           directory: string;
-          model: string;
+          model: string | null;
           cost: number;
           parent_id: string | null;
           time_updated: number;
-          title: string;
+          title?: string | null;
+          slug?: string;
           time_created?: number;
         };
 
         const sessionId = session.id;
+        if (seen?.has(sessionId)) continue;
         const directory = session.directory;
         const projectId = deriveProjectKey(directory, sourceId, session.project_id);
 
-        // Query messages ordered by time_created (or time_updated if that's all that's available)
-        let msgStmt: Database.Statement<unknown[]>;
-        if (hasMessageTimeCreated) {
-          msgStmt = db.prepare(
-            'SELECT * FROM message WHERE session_id = ? ORDER BY time_created',
-          );
-        } else {
-          msgStmt = db.prepare(
-            'SELECT * FROM message WHERE session_id = ? ORDER BY time_updated',
-          );
-        }
         const msgRows = msgStmt.all(sessionId);
-
-        // Parts live in their own table, one row per part, keyed by message_id -
-        // message.data does not embed a parts array.
-        const hasPartTimeCreated = columnExists(db, 'part', 'time_created');
-        const partStmt = db.prepare(
-          `SELECT * FROM part WHERE message_id = ? ORDER BY ${hasPartTimeCreated ? 'time_created' : 'time_updated'}`,
-        );
 
         const messages: SessionMessage[] = [];
         const logEntries: RawLogEntry[] = [];
@@ -152,58 +198,52 @@ export async function listOpenCodeSessions(
         const fileChanges: FileChangeEntry[] = [];
         let firstTimestamp = 0;
         let lastTimestamp = 0;
+        let firstUserText = '';
 
-        for (const msgRow of msgRows as Array<{
-          id: string;
-          session_id: string;
-          time_created: number;
-          time_updated: number;
-          data: string;
-        }>) {
+        for (const msgRow of msgRows) {
           // Use time_created if available, otherwise fall back to time_updated
           const msgTime = msgRow.time_created || msgRow.time_updated;
 
           if (!firstTimestamp) firstTimestamp = msgTime;
           lastTimestamp = msgTime;
 
-          let msgRole: 'user' | 'assistant' = 'assistant';
-          try {
-            const msgData = JSON.parse(msgRow.data) as Record<string, unknown>;
-            if (msgData['role'] === 'user') msgRole = 'user';
-          } catch {
-            // Malformed message data - default to assistant, no role signal available
-          }
-
-          const partRows = partStmt.all(msgRow.id) as Array<{ data: string }>;
-          const parts: Array<{
-            id?: string;
-            type: string;
-            tool?: string;
-            text?: string;
-            callID?: string;
-            state?: Record<string, unknown>;
-          }> = [];
+          const msgData = readObject<MessageData>(msgRow.data);
+          const msgRole = msgRow.type ?? (msgData?.role === 'user' ? 'user' : 'assistant');
+          const parts: MessagePart[] = [];
+          const partRows = partStmt?.all({ message: msgRow.id, session: sessionId }) ?? [];
           for (const partRow of partRows) {
-            try {
-              parts.push(JSON.parse(partRow.data));
-            } catch {
-              // Skip malformed part rows without failing the whole message
+            const part = readObject<MessagePart>(partRow.data);
+            if (!part) continue;
+            if (partRow.call_id != null) part.callID = partRow.call_id;
+            parts.push(part);
+          }
+          // Split v2 parts precede any remaining inline assistant content.
+          if (v2 && msgRole === 'assistant' && Array.isArray(msgData?.content)) {
+            for (const part of msgData.content) {
+              if (part && typeof part === 'object' && 'type' in part) parts.push(part as MessagePart);
             }
           }
 
           // Build content for SessionMessage
           const contentBlocks: ContentBlock[] = [];
-          let contentString = '';
+          let contentString = v2 && msgRole === 'user' && typeof msgData?.text === 'string'
+            ? msgData.text
+            : '';
+          if (contentString) contentBlocks.push({ type: 'text', text: contentString });
           let isTextOnly = true;
           const messageToolNames: string[] = [];
 
           for (const part of parts) {
-            if (part.type === 'text' && part.text) {
+            if (part.type === 'text' && typeof part.text === 'string' && part.text) {
               contentString += (contentString ? '\n' : '') + part.text;
+              contentBlocks.push({ type: 'text', text: part.text });
+            } else if (v2 && part.type === 'reasoning' && typeof part.text === 'string' && part.text) {
+              isTextOnly = false;
+              contentBlocks.push({ type: 'thinking', text: part.text });
             } else if (part.type === 'tool') {
               isTextOnly = false;
-              const toolName = part.tool ?? 'unknown';
-              const toolUseId = part.callID || '';
+              const toolName = part.tool ?? part.name ?? 'unknown';
+              const toolUseId = part.callID ?? part.id ?? '';
               messageToolNames.push(toolName);
 
               // Parse input from state
@@ -222,15 +262,7 @@ export async function listOpenCodeSessions(
                 timestamp: timestampFromMs(msgTime),
               };
 
-              // Try to extract output from state (for tool_result parts in some tests)
-              let output: string | undefined;
-              if (part.state) {
-                // state is already a parsed object (not a JSON string)
-                const state = part.state;
-                if (state['output'] !== undefined) {
-                  output = typeof state['output'] === 'string' ? state['output'] : JSON.stringify(state['output']);
-                }
-              }
+              const output = part.state && readToolOutput(part.state);
               if (output) {
                 toolEntry.output = output;
               }
@@ -264,6 +296,7 @@ export async function listOpenCodeSessions(
             }
           }
 
+          if (!firstUserText && msgRole === 'user') firstUserText = contentString.trim();
           messages.push({
             uuid: msgRow.id,
             type: msgRole,
@@ -301,12 +334,12 @@ export async function listOpenCodeSessions(
           sourceId,
           projectId,
           filePath: dbPath,
-          slug: '',
-          title: session.title,
+          slug: v2 ? session.slug ?? '' : '',
+          title: session.title || (firstUserText ? truncate(firstUserText, 60) : '(untitled)'),
           status,
           turnCount: messages.filter(m => m.type === 'user').length,
           costUsd: session.cost,
-          model: parseModel(session.model),
+          model: session.model === null ? 'unknown' : parseModel(session.model),
           startedAt,
           lastActivityAt,
           durationMs,
@@ -331,6 +364,18 @@ export async function listOpenCodeSessions(
     }
 
     return sessions;
+  };
+
+  try {
+    return db.transaction(() => {
+      if (!columnExists(db, 'session_v2', 'id')) return readSessions(false);
+
+      const current = readSessions(true);
+      if (!columnExists(db, 'session', 'id')) return current;
+
+      const seen = new Set(current.map(session => session.id));
+      return [...current, ...readSessions(false, seen)];
+    })();
   } finally {
     db.close();
   }
